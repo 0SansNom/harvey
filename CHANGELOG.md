@@ -37,7 +37,7 @@ minor versions can still change behaviour.
   read again on the next cycle, with sending held. After three failed tries
   (a cycle that timed out on it counts) the follow-ups to that person and their
   colleagues are cancelled and the reply goes to you, so one message can't hold
-  sending for good.
+  sending for good. An opt-out Sellbird recognises is honoured even then.
 - **Drafts held by an unread inbox no longer stop prospecting and writing.**
   While sending was held because replies couldn't be read, ready drafts still
   made `send_campaign` the cycle's job, which deployed nothing, so the Scout

@@ -270,3 +270,75 @@ async def test_a_bounce_tried_again_counts_once(state):
     state.log_action = _fails_once(state.log_action)
     await _until_handled(handler)
     assert await state.get_setting("bounce_count") == "1"
+
+
+def _events(state):
+    seen, works = [], state.record_event
+
+    async def record(kind, data):
+        seen.append((kind, data["intent"], data["needs_you"]))
+        return await works(kind, data)
+
+    state.record_event = record
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["_our_text", "_classify_intent", "_process_reply"])
+@pytest.mark.parametrize("body, opted_out", [
+    ("unsubscribe", True),
+    # Our own footer, quoted without a mark, is not their opt-out.
+    ('Yes, call me on Tuesday please.\n\nNot interested? Reply "no thanks" and I won\'t email again.', False),
+])
+async def test_giving_up_still_honours_an_opt_out(state, broken, body, opted_out):
+    pid = await _follow_up(state)
+    handler = _handler(state, body)
+    setattr(handler, broken, _broken)
+    await _until_handled(handler)
+    assert ((await state.get_prospect(pid)).status == "opted_out") is opted_out
+    assert bool(await state.is_suppressed("b@two.example")) is opted_out
+
+
+@pytest.mark.asyncio
+async def test_giving_up_honours_an_opt_out_only_the_model_recognised(state):
+    pid = await _follow_up(state)
+    handler = _handler(state, "Leave me be, would you")
+    handler.brain._intent = "unsubscribe"
+    works = state.update_prospect_status
+
+    async def fails_in_process_reply(prospect_id, status):
+        import sys
+        if status == "opted_out" and sys._getframe(1).f_code.co_name == "_process_reply":
+            await _broken()
+        await works(prospect_id, status)
+
+    state.update_prospect_status = fails_in_process_reply
+    await _until_handled(handler)
+    assert (await state.get_prospect(pid)).status == "opted_out"
+    assert await state.is_suppressed("b@two.example")
+
+
+@pytest.mark.asyncio
+async def test_giving_up_keeps_the_inbox_and_tells_listeners_once(state):
+    await _follow_up(state)
+    handler = _handler(state)
+    handler._process_reply = _broken
+    events = _events(state)
+    for _ in range(3):
+        await handler._read_inbox(handler.provider, "box2")
+    [convo] = await _conversations(state)
+    async with state._connect() as db:
+        async with db.execute("SELECT mailbox_id FROM conversations WHERE id = ?", (convo.id,)) as rows:
+            assert (await rows.fetchone())[0] == "box2"
+    assert events == [("reply.received", "escalate", True)]
+
+
+@pytest.mark.asyncio
+async def test_an_error_between_storing_and_the_event_does_not_lose_the_event(state):
+    await _follow_up(state)
+    handler = _handler(state)
+    events = _events(state)
+    state.update_conversation = _fails_once(state.update_conversation)  # tagging the inbox
+    assert [await handler._read_inbox(handler.provider, "box2") for _ in range(2)] == [False, True]
+    assert events == [("reply.received", "question", False)]
+    assert not await state.get_setting("reply_told:in1")

@@ -60,6 +60,8 @@ REPLY_TRIES_KEY = "reply_tries:"
 # The conversation a reply was stored in, kept until it is fully handled, so
 # trying it again doesn't store it twice.
 REPLY_STORED_KEY = "reply_stored:"
+# Set once its reply.received event is recorded, so that isn't sent twice.
+REPLY_TOLD_KEY = "reply_told:"
 
 # Intents that get an automated reply. Everything else is closed,
 # deferred, or escalated to a human.
@@ -857,6 +859,23 @@ class Handler:
         if reply_key:
             await self.state.set_setting(REPLY_STORED_KEY + reply_key, convo_id)
 
+    async def _tell_reply_received(self, prospect, convo_id: str, campaign_id: str, intent: str,
+                                   text: str, needs_you: bool, reply_key: str):
+        """Tell whoever is listening (sellbird.events), once per reply. Never
+        stops the reply."""
+        try:
+            if reply_key and await self.state.get_setting(REPLY_TOLD_KEY + reply_key):
+                return
+            await self.state.record_event("reply.received", {
+                "person": await self.state.person_for_event(prospect.id),
+                "conversation_id": convo_id, "campaign_id": campaign_id or "",
+                "intent": intent, "text": (text or "")[:4000],
+                "needs_you": needs_you})
+            if reply_key:
+                await self.state.set_setting(REPLY_TOLD_KEY + reply_key, "1")
+        except Exception as e:
+            logger.warning(f"Handler: could not record the reply event: {type(e).__name__}")
+
     async def _process_reply(
         self,
         lead_email: str,
@@ -986,16 +1005,8 @@ class Handler:
             await self.state.update_conversation(convo.id, mailbox_id=reply_meta["mailbox_id"])
         if convo.stage != old_stage:
             logger.info(f"Handler: Stage for {lead_email}: {old_stage} -> {convo.stage}")
-        # Tell whoever is listening (sellbird.events). Never stops the reply.
-        try:
-            if earlier is None:
-                await self.state.record_event("reply.received", {
-                    "person": await self.state.person_for_event(prospect.id),
-                    "conversation_id": convo.id, "campaign_id": campaign_id or "",
-                    "intent": intent, "text": (reply_text or "")[:4000],
-                    "needs_you": bool(handed_off or escalate)})
-        except Exception as e:
-            logger.warning(f"Handler: could not record the reply event: {type(e).__name__}")
+        await self._tell_reply_received(prospect, convo.id, campaign_id, intent, reply_text,
+                                        bool(handed_off or escalate), reply_key)
 
         # 2d. They wrote that they booked a time: record it, which stops every
         # follow-up to them and to colleagues at their company.
@@ -1353,7 +1364,8 @@ class Handler:
                 logger.error(f"Handler: error processing {msg.from_email}: {e}")
                 # Left unprocessed, it is read again next cycle, and sending
                 # waits: dropped, an opt-out's follow-ups would still go out.
-                consumed = tries >= MAX_REPLY_TRIES and await self._give_up_on_reply(msg, dedup_key, e)
+                consumed = tries >= MAX_REPLY_TRIES and await self._give_up_on_reply(
+                    msg, dedup_key, mailbox_id, e)
                 if not consumed:
                     self.last_read_problem = f"a reply from {msg.from_email} couldn't be handled ({e})"
                     complete = False
@@ -1362,6 +1374,7 @@ class Handler:
                     await self.state.mark_reply_processed(dedup_key)
                     await self.state.delete_setting(tries_key)
                     await self.state.delete_setting(REPLY_STORED_KEY + dedup_key)
+                    await self.state.delete_setting(REPLY_TOLD_KEY + dedup_key)
 
         where = f" in {label}" if label else ""
         if handled:
@@ -1375,10 +1388,12 @@ class Handler:
             provider.confirm_read()
         return complete
 
-    async def _give_up_on_reply(self, msg, reply_key: str, error: Exception) -> bool:
+    async def _give_up_on_reply(self, msg, reply_key: str, mailbox_id: str | None,
+                                error: Exception) -> bool:
         """After MAX_REPLY_TRIES tries, stop the follow-ups to this person and
         their colleagues and hand the message to you, so one bad message can't
-        hold sending for good. False if this fails too: tried again."""
+        hold sending for good. An opt-out is still honoured. False if this
+        fails too: tried again."""
         try:
             if msg.is_bounce:
                 item = await self.state.find_outbox_by_message_id(msg.in_reply_to)
@@ -1386,14 +1401,13 @@ class Handler:
                 if prospect:
                     await self.state.cancel_pending_outbox_for_prospect(prospect.id, reason="bounced")
                     await self.state.update_prospect_email(prospect.id, prospect.email, "invalid")
+                    await self._suppress(prospect.email, "bounced", "bounce")
             else:
                 prospect = await self.state.get_prospect_by_email(msg.from_email)
                 if prospect:
                     await self.state.cancel_pending_outbox_for_prospect(prospect.id)
-                    if prospect.status != "opted_out":
-                        await self.state.update_prospect_status(prospect.id, "replied")
                     await self._stop_colleagues(prospect)
-                    await self._hand_over(prospect, msg.body.strip(), reply_key)
+                    await self._hand_over(prospect, msg.body.strip(), reply_key, mailbox_id)
             await self.state.log_action(
                 action_type="escalation",
                 agent="handler",
@@ -1408,14 +1422,45 @@ class Handler:
                      f"{MAX_REPLY_TRIES} tries. Handed to you.")
         return True
 
-    async def _hand_over(self, prospect, body: str, reply_key: str):
-        """Put a reply Sellbird couldn't handle in their conversation, as
-        yours to answer."""
+    async def _hand_over(self, prospect, body: str, reply_key: str, mailbox_id: str | None):
+        """Honour an opt-out in a reply Sellbird couldn't handle, and put the
+        reply in their conversation, as yours to answer."""
+        try:
+            ours = await self._our_text(prospect)
+        except Exception as e:  # may be what keeps failing: today's footer will do
+            logger.debug(f"Handler: couldn't read what we sent them: {e}")
+            ours = OurText([compliance_of(self.config).opt_out_line, DEFAULT_OPT_OUT_LINE,
+                            PREVIOUS_DEFAULT_OPT_OUT_LINE])
+        stripped = strip_quoted_reply(body) or body
+        text = ours.remove(stripped).strip() or stripped
         earlier = await self._stored_conversation(reply_key)
-        if earlier is not None:
-            await self.state.update_conversation(earlier.id, intent="escalate", status="needs_human")
-            return
-        message = Message(sender="prospect", content=strip_quoted_reply(body) or body)
+        opt_out = _opt_out_reason(ours.remove(body), text)
+        if opt_out is None and earlier is not None and earlier.intent == "unsubscribe":
+            opt_out = MODEL_OPT_OUT  # an earlier try got as far as asking the model
+        already_out = prospect.status == "opted_out"
+        if already_out or opt_out:
+            await self.state.update_prospect_status(prospect.id, "opted_out")
+            await self._suppress(prospect.email, "opted_out", "reply")
+        else:
+            await self.state.update_prospect_status(prospect.id, "replied")
+        intent = "unsubscribe" if opt_out else "escalate"
+
+        convo_id = earlier.id if earlier else await self._store_for_you(prospect, text, reply_key)
+        await self.state.update_conversation(
+            convo_id, intent=intent, status="needs_human",
+            **({"stage": "closed_lost"} if opt_out else {}),
+            **({"mailbox_id": mailbox_id} if mailbox_id is not None else {}))
+        if opt_out and not already_out:
+            await self.state.log_action(
+                action_type="opt_out", agent="handler",
+                details={"prospect_id": prospect.id, "prospect_email": prospect.email,
+                         **opt_out, "message": text[:1000], "conversation_id": convo_id})
+        if not already_out:  # as in _process_reply: no event for someone who had opted out
+            await self._tell_reply_received(prospect, convo_id, "", intent, text, True, reply_key)
+
+    async def _store_for_you(self, prospect, text: str, reply_key: str) -> str:
+        """Add their message to the conversation they have, or a new one."""
+        message = Message(sender="prospect", content=text)
         convos = (await self.state.get_conversations_by_status("needs_human")
                   + await self.state.get_conversations_by_status("open"))
         convo = next((c for c in convos if c.prospect_id == prospect.id), None)
@@ -1426,9 +1471,9 @@ class Handler:
         else:
             convo_id = convo.id
             convo.thread.append(message)
-            await self.state.update_conversation(
-                convo_id, thread_json=convo.thread_json(), intent="escalate", status="needs_human")
+            await self.state.update_conversation(convo_id, thread_json=convo.thread_json())
         await self._note_stored(reply_key, convo_id)
+        return convo_id
 
     async def _handle_bounce(self, msg):
         """A bounce is a data bug AND a reputation threat. Fix both."""
