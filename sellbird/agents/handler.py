@@ -1010,7 +1010,10 @@ class Handler:
 
         # 2d. They wrote that they booked a time: record it, which stops every
         # follow-up to them and to colleagues at their company.
-        if intent not in ("unsubscribe", "not_interested") and said_they_booked(reply_text):
+        # An earlier try may have recorded it already.
+        recorded = earlier is not None and prospect.status == "meeting"
+        if (intent not in ("unsubscribe", "not_interested") and not recorded
+                and said_they_booked(reply_text)):
             booked = await self.state.record_booking(
                 prospect.id, note="They wrote that they booked a time.", by="sellbird")
             if booked:
@@ -1372,9 +1375,8 @@ class Handler:
             finally:
                 if consumed:
                     await self.state.mark_reply_processed(dedup_key)
-                    await self.state.delete_setting(tries_key)
-                    await self.state.delete_setting(REPLY_STORED_KEY + dedup_key)
-                    await self.state.delete_setting(REPLY_TOLD_KEY + dedup_key)
+                    await self.state.delete_setting(
+                        tries_key, REPLY_STORED_KEY + dedup_key, REPLY_TOLD_KEY + dedup_key)
 
         where = f" in {label}" if label else ""
         if handled:

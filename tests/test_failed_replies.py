@@ -144,14 +144,15 @@ async def test_an_error_after_queueing_the_answer_does_not_queue_two(state):
     assert len(await state.get_outbox(status="pending_review")) == 1
 
 
-def _fails_once(works, *, after=False, error=RuntimeError("database is locked"), when=lambda *a: True):
-    """``works``, except that its first call (matching ``when``) raises."""
-    left = [1]
+def _fails(works, *, times=1, after=False, error=RuntimeError("database is locked"),
+           when=lambda *a: True):
+    """``works``, except that its first ``times`` calls (matching ``when``) raise."""
+    left = [times]
 
     async def call(*a, **k):
         fail = left[0] and when(*a)
         if fail:
-            left[0] = 0
+            left[0] -= 1
             if after:
                 await works(*a, **k)
             raise error
@@ -214,7 +215,7 @@ async def test_a_retry_keeps_one_message_one_stage_step_and_one_event(state, err
     handler = _handler(state)
     handler.provider.inbound.append(InboundMessage(
         provider_id="in2", from_email="b@two.example", subject="s", body="And the setup?"))
-    handler._queue_native_reply = _fails_once(handler._queue_native_reply, error=error)
+    handler._queue_native_reply = _fails(handler._queue_native_reply, error=error)
     stages, events = [], []
     real_stage, real_event = handler._determine_stage, state.record_event
 
@@ -240,7 +241,7 @@ async def test_a_retry_after_the_conversation_closed_reuses_it(state, body, inte
     pid = await _follow_up(state)
     handler = _handler(state, body)
     handler.brain._intent = intent
-    state.update_prospect_status = _fails_once(
+    state.update_prospect_status = _fails(
         state.update_prospect_status, after=True, when=lambda _pid, s: s == status)
     await _until_handled(handler)
     assert (await state.get_prospect(pid)).status == status
@@ -267,7 +268,7 @@ async def test_a_bounce_tried_again_counts_once(state):
     await _follow_up(state)
     handler = _handler(state, "no such user", from_email="mailer-daemon@example.org",
                        in_reply_to="<sent@example.org>", is_bounce=True)
-    state.log_action = _fails_once(state.log_action)
+    state.log_action = _fails(state.log_action)
     await _until_handled(handler)
     assert await state.get_setting("bounce_count") == "1"
 
@@ -304,15 +305,9 @@ async def test_giving_up_honours_an_opt_out_only_the_model_recognised(state):
     pid = await _follow_up(state)
     handler = _handler(state, "Leave me be, would you")
     handler.brain._intent = "unsubscribe"
-    works = state.update_prospect_status
-
-    async def fails_in_process_reply(prospect_id, status):
-        import sys
-        if status == "opted_out" and sys._getframe(1).f_code.co_name == "_process_reply":
-            await _broken()
-        await works(prospect_id, status)
-
-    state.update_prospect_status = fails_in_process_reply
+    # Fails on each of the three tries, then works for the hand-over.
+    state.update_prospect_status = _fails(
+        state.update_prospect_status, times=3, when=lambda _pid, status: status == "opted_out")
     await _until_handled(handler)
     assert (await state.get_prospect(pid)).status == "opted_out"
     assert await state.is_suppressed("b@two.example")
@@ -338,7 +333,41 @@ async def test_an_error_between_storing_and_the_event_does_not_lose_the_event(st
     await _follow_up(state)
     handler = _handler(state)
     events = _events(state)
-    state.update_conversation = _fails_once(state.update_conversation)  # tagging the inbox
+    state.update_conversation = _fails(state.update_conversation)  # tagging the inbox
     assert [await handler._read_inbox(handler.provider, "box2") for _ in range(2)] == [False, True]
     assert events == [("reply.received", "question", False)]
     assert not await state.get_setting("reply_told:in1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("times", [1, 3])
+async def test_a_meeting_they_booked_is_recorded_once(state, times):
+    pid = await _follow_up(state)
+    handler = _handler(state, "I just booked a time on your calendar. How much is it?")
+    handler._queue_native_reply = _fails(handler._queue_native_reply, times=times)
+    await _until_handled(handler)
+    assert len(await state.get_meetings()) == 1
+    assert (await state.get_prospect(pid)).status == "meeting"
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_offer_is_handed_off_once(state, monkeypatch):
+    from sellbird import handoff
+    calls = []
+
+    async def hand_off(*_a):
+        calls.append(1)
+        return {"ok": True, "text": "done"}
+
+    async def draft(*_a, **_k):
+        return "On its way."
+
+    monkeypatch.setattr(handoff, "hand_off", hand_off)
+    await _follow_up(state)
+    handler = _handler(state, "Yes please, send it over")
+    handler.brain._intent = "accepted_offer"
+    handler._generate_response = draft
+    handler._queue_native_reply = _fails(handler._queue_native_reply)
+    await _until_handled(handler)
+    assert len(calls) == 1
+    assert len(await state.get_outbox(status="pending_review")) == 1
